@@ -1,4 +1,7 @@
 import argparse
+import copy
+import unicodedata
+import shutil
 import base64
 import collections
 import csv
@@ -21,8 +24,33 @@ import urllib.parse
 
 UTC = dt.timezone.utc
 PEM = re.compile(rb'-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----', re.S)
-DEFAULTS = ['/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/certs/ca-certificates.crt']
+DEFAULTS = ['/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/certs/ca-certificates.crt', '/etc/ssl/ca-bundle.pem', '/var/lib/ca-certificates/ca-bundle.pem']
 EXTENSIONS = {'.pem', '.crt', '.cer'}
+
+
+def bounded_read(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('input must be a regular file')
+        if info.st_size > limit:
+            raise ValueError('input exceeds byte limit')
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('input exceeds byte limit')
+        return raw
+
+
+def safe_text(value):
+    return ''.join(ch if not unicodedata.category(ch).startswith('C') else
+                   '\\u%04x' % ord(ch) for ch in str(value))
+
+
+def csv_safe(value):
+    if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+        return "'" + value
+    return value
 
 
 def iso(value):
@@ -53,7 +81,7 @@ def decode(pem):
 
 
 def openssl_details(pem, enabled):
-    if not enabled:
+    if not enabled or enabled == 'off':
         return {}
     try:
         result = subprocess.run(
@@ -109,6 +137,9 @@ def discover(inputs, recursive, max_files):
                 if key not in seen:
                     seen.add(key)
                     found.append(path)
+                    if len(found) >= max_files:
+                        errors.append({"path": str(path), "error": "maximum file count reached"})
+                        return sorted(found, key=str), errors
         except OSError as error:
             errors.append({'path': str(path), 'error': str(error)})
     return sorted(found, key=str), errors
@@ -119,6 +150,9 @@ def scan(paths, args):
     records = []
     files = []
     errors = []
+    cache = {}
+    args._pem_cache = {}
+    total = 0
     for path in paths:
         item = {'path': str(path), 'bytes': None, 'certificates': 0, 'status': 'ok'}
         files.append(item)
@@ -127,10 +161,16 @@ def scan(paths, args):
             item['bytes'] = size
             if size > args.max_bytes:
                 raise ValueError(f'file exceeds --max-bytes ({size})')
-            raw = path.read_bytes()
+            raw = bounded_read(path, min(args.max_bytes, args.max_total_bytes - total))
+            total += len(raw)
+            item["sha256"] = hashlib.sha256(raw).hexdigest()
+            item["bytes"] = len(raw)
             blocks = PEM.findall(raw)
             if not blocks:
-                raise ValueError('no PEM certificate blocks found')
+                if path.suffix.lower() in EXTENSIONS and raw.startswith(b'\x30'):
+                    blocks = [base64.b64encode(raw)]
+                else:
+                    raise ValueError('no PEM certificate blocks found')
             for index, body in enumerate(blocks, 1):
                 pem = b'-----BEGIN CERTIFICATE-----\n' + body + b'\n-----END CERTIFICATE-----\n'
                 try:
@@ -141,11 +181,20 @@ def scan(paths, args):
                 except (ValueError, TypeError) as error:
                     errors.append({'path': str(path), 'index': index, 'error': str(error)})
                     continue
-                decoded, failure = decode(pem)
+                if len(records) >= args.max_certificates:
+                    errors.append({"path": str(path), "error": "certificate limit reached"})
+                    return records, files, errors
+                digest = hashlib.sha256(der).hexdigest()
+                if digest not in cache:
+                    decoded, failure = decode(pem)
+                    cache[digest] = (decoded, failure, openssl_details(pem, args.openssl))
+                    if args.verify_with:
+                        args._pem_cache[digest] = pem
+                decoded, failure, details = cache[digest]
+                details = copy.deepcopy(details)
                 before = parse_time(decoded.get('notBefore'))
                 after = parse_time(decoded.get('notAfter'))
                 remaining = (after - now).total_seconds() / 86400 if after else None
-                details = openssl_details(pem, args.openssl)
                 flags = []
                 if failure:
                     flags.append('decode_failure')
@@ -236,136 +285,6 @@ def build_report(records, files, errors, args):
     }
 
 
-def render(report, args):
-    lines = []
-    def write(value=''):
-        lines.append(str(value))
-    def section(name):
-        write(); write(name); write('-' * 88)
-    write('CA TRUST AUDITOR — DETAILED CERTIFICATE INVENTORY')
-    write('=' * 88)
-    write(f"Host: {report['hostname']}")
-    write(f"Generated: {report['generated_at']}")
-    write(f"Expiration warning threshold: {args.warn_days} days")
-    write(f"OpenSSL metadata: {args.openssl}")
-    section('INVENTORY SUMMARY')
-    for key, value in report['summary'].items():
-        write(f"{key.replace('_', ' ').title():32} {value}")
-    section('CERTIFICATE VALIDITY DISTRIBUTION')
-    for key, value in report['validity_buckets'].items():
-        write(f'{key:24} {value:>7}')
-    section('SIGNATURE ALGORITHMS')
-    for key, value in report['signature_algorithms'].items():
-        write(f'{key:48} {value:>7}')
-    section('MOST COMMON ISSUERS')
-    for item in report['top_issuers']:
-        write(f"{item['count']:>6}  {item['issuer']}")
-    section('SCANNED FILES')
-    for item in report['files']:
-        write(f"{item['status'].upper():6} {item['certificates']:>5} certificates {str(item['bytes']):>12} bytes  {item['path']}")
-    section('CERTIFICATE DETAILS')
-    selected = report['certificates'] if args.all else [item for item in report['certificates'] if item['flags']]
-    if not selected:
-        write('No flagged certificates. Use --all to display the complete inventory.')
-    for item in selected[:args.max_display]:
-        write()
-        write(f"SOURCE       {item['path']} [{item['index']}]")
-        write(f"SUBJECT      {item['subject'] or 'unknown'}")
-        write(f"ISSUER       {item['issuer'] or 'unknown'}")
-        write(f"SERIAL       {item['serial_number'] or 'unknown'}")
-        write(f"SHA256       {item['sha256']}")
-        write(f"SHA1         {item['sha1']}")
-        write(f"DER BYTES    {item['der_bytes']}")
-        write(f"VALID FROM   {item['not_before'] or 'unknown'}")
-        write(f"VALID UNTIL  {item['not_after'] or 'unknown'}")
-        write(f"DAYS LEFT    {item['days_remaining']}")
-        write(f"SELF ISSUED  {item['self_issued']}")
-        write(f"FLAGS        {', '.join(item['flags']) or 'none'}")
-        for key, value in item['openssl'].items():
-            if value is not None and key != 'openssl_text':
-                write(f"{key.upper():14} {value}")
-        if item['decode_error']:
-            write(f"DECODE ERROR {item['decode_error']}")
-    if len(selected) > args.max_display:
-        write(f'... {len(selected) - args.max_display} additional certificates omitted; increase --max-display')
-    section('DUPLICATE CERTIFICATES')
-    if not report['duplicates']:
-        write('None detected in the selected inputs')
-    for item in report['duplicates'][:args.top]:
-        write(f"{item['sha256']} ({item['occurrences']} copies)")
-        for location in item['locations'][:args.top]:
-            write(f"  {location['path']} [{location['index']}]")
-    section('ERRORS')
-    if not report['errors']:
-        write('No file or PEM parsing errors')
-    for error in report['errors']:
-        write(json.dumps(error, ensure_ascii=False))
-    section('INTERPRETATION')
-    write('Expiry, duplication and metadata findings are inventory observations, not proof of compromise.')
-    write('Self-issued does not establish cryptographic self-signature verification.')
-    write('This tool does not validate certificate chains, revocation, trust purpose or vendor distrust policy.')
-    write('Multiple standard bundle paths may reference the same trust store and inflate duplicate counts.')
-    return '\n'.join(lines) + '\n'
-
-
-def output(report, args):
-    if args.format == 'text':
-        content = render(report, args)
-    elif args.format == 'json':
-        content = json.dumps(report, indent=2, ensure_ascii=False) + '\n'
-    elif args.format == 'jsonl':
-        content = ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in report['certificates'])
-    else:
-        buffer = io.StringIO()
-        fields = ['path', 'index', 'sha256', 'sha1', 'subject', 'issuer', 'serial_number',
-                  'not_before', 'not_after', 'days_remaining', 'self_issued', 'flags', 'decode_error']
-        writer = csv.DictWriter(buffer, fieldnames=fields)
-        writer.writeheader()
-        for item in report['certificates']:
-            writer.writerow({key: ','.join(item[key]) if key == 'flags' else item.get(key) for key in fields})
-        content = buffer.getvalue()
-    if args.output:
-        pathlib.Path(args.output).write_text(content, encoding='utf-8')
-    else:
-        sys.stdout.write(content)
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Verbose, read-only Linux CA bundle auditor')
-    parser.add_argument('paths', nargs='*')
-    parser.add_argument('--recursive', action='store_true')
-    parser.add_argument('--warn-days', type=int, default=90)
-    parser.add_argument('--max-bytes', type=int, default=64 * 1024 * 1024)
-    parser.add_argument('--max-files', type=int, default=10000)
-    parser.add_argument('--max-display', type=int, default=500)
-    parser.add_argument('--top', type=int, default=25)
-    parser.add_argument('--all', action='store_true')
-    parser.add_argument('--openssl', choices=['off', 'summary', 'full'], default='summary')
-    parser.add_argument('--format', choices=['text', 'json', 'jsonl', 'csv'], default='text')
-    parser.add_argument('--output')
-    args = parser.parse_args()
-    for name in ('max_bytes', 'max_files', 'max_display', 'top'):
-        if getattr(args, name) <= 0:
-            parser.error(f'--{name.replace("_", "-")} must be positive')
-    if args.warn_days < 0:
-        parser.error('--warn-days must be nonnegative')
-    paths = args.paths or [path for path in DEFAULTS if pathlib.Path(path).is_file()][:1]
-    if not paths:
-        parser.error('no default CA bundle found; specify a path')
-    args.paths = paths
-    discovered, discovery_errors = discover(paths, args.recursive, args.max_files)
-    records, files, errors = scan(discovered, args)
-    report = build_report(records, files, discovery_errors + errors, args)
-    try:
-        output(report, args)
-    except OSError as error:
-        print(f'Output error: {error}', file=sys.stderr)
-        return 2
-    return 1 if report['errors'] else 0
-
-
-
-
 class Palette:
     def __init__(self, enabled=False):
         self.enabled = enabled
@@ -373,12 +292,12 @@ class Palette:
             "reset": "0",
             "bold": "1",
             "dim": "2",
-            "red": "31",
-            "green": "32",
-            "yellow": "33",
+            "red": "38;2;217;155;155",
+            "green": "38;2;157;189;168",
+            "yellow": "38;2;216;180;138",
             "blue": "34",
             "magenta": "35",
-            "cyan": "36",
+            "cyan": "38;2;167;198;217",
             "white": "37",
         }
 
@@ -444,13 +363,13 @@ class TerminalCanvas:
 
     def subsection(self, title):
         self.blank()
-        self.write(self.palette.apply(title, "bold"))
+        self.write(self.palette.apply(safe_text(title), "bold"))
         self.write(self.hline * min(len(title), self.width))
 
     def wrap(self, value, prefix="", continuation=None):
         import textwrap
         continuation = continuation if continuation is not None else " " * len(prefix)
-        text = str(value).replace("\t", " ")
+        text = safe_text(value)
         for paragraph in text.splitlines() or [""]:
             lines = textwrap.wrap(
                 paragraph,
@@ -491,10 +410,14 @@ class TerminalCanvas:
                 if widths[index] <= 7:
                     break
                 widths[index] -= 1
+        widths = list(widths)
+        available = self.width - self.indent - 3 * (count - 1)
+        while sum(widths) > available and max(widths) > 7:
+            widths[widths.index(max(widths))] -= 1
         align = align or ["left"] * count
 
         def cell(value, size, direction):
-            value = str(value).replace("\n", " ")
+            value = safe_text(value)
             if len(value) > size:
                 value = value[:max(0, size - 3)] + "..."
             if direction == "right":
@@ -517,7 +440,7 @@ class TerminalCanvas:
         ratio = max(0, min(1, value / maximum))
         filled = round(ratio * width)
         graphic = self.bar_fill * filled + self.bar_empty * (width - filled)
-        self.write(f"{label:<19} {graphic} {value:>6} {suffix}")
+        self.write(f"{label:<19} {self.palette.heading(graphic)} {value:>6} {suffix}")
 
     def notice(self, severity, message):
         severity = severity.upper()
@@ -780,11 +703,12 @@ def detailed_findings(report, warn_days):
 
 def render_header(canvas, report, args):
     canvas.title(
-        "CA TRUST AUDITOR / CERTIFICATE FORENSICS",
+        "CA TRUST AUDITOR 2.0 / LUNAR EDITION",
         "Linux trust-store inventory and cryptographic metadata review",
     )
     canvas.blank()
     canvas.pair("Host", report["hostname"])
+    canvas.pair("Distribution", report.get("platform", {}).get("distribution", {}).get("PRETTY_NAME", "unknown"))
     canvas.pair("Generated UTC", report["generated_at"])
     canvas.pair("Certificate sources", ", ".join(report["parameters"]["paths"]))
     canvas.pair("Warning threshold", f"{args.warn_days} days")
@@ -1080,7 +1004,7 @@ def render_certificate_details(canvas, report, args):
     canvas.section("13 / Certificate-by-certificate investigation")
     records = report["certificates"]
     if not args.all:
-        records = [record for record in records if record["flags"]]
+        records = [record for record in records if record["flags"] or certificate_grade(record)]
     if args.sort == "expiration":
         records = sorted(
             records,
@@ -1241,7 +1165,7 @@ def export_enhanced(report, args):
                 "basic_constraints", "key_usage",
             ):
                 row[key] = details.get(key)
-            writer.writerow(row)
+            writer.writerow({key: csv_safe(value) for key, value in row.items()})
         content = buffer.getvalue()
     if args.output:
         write_atomic(args.output, content)
@@ -1279,6 +1203,8 @@ def enhanced_parser():
     parser.add_argument("--warn-days", type=int, default=90)
     parser.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--max-files", type=int, default=10000)
+    parser.add_argument("--max-total-bytes", type=int, default=256 * 1024 * 1024)
+    parser.add_argument("--max-certificates", type=int, default=20000)
     parser.add_argument("--max-display", type=int, default=500)
     parser.add_argument("--top", type=int, default=25)
     parser.add_argument("--all", action="store_true")
@@ -1304,7 +1230,7 @@ def enhanced_parser():
 
 
 def validate_enhanced_arguments(parser, args):
-    for key in ("max_bytes", "max_files", "max_display", "top", "months"):
+    for key in ("max_bytes", "max_files", "max_display", "top", "months", "max_total_bytes", "max_certificates"):
         if getattr(args, key) <= 0:
             parser.error(f"--{key.replace('_', '-')} must be positive")
     if args.width < 64 or args.width > 300:
@@ -1493,10 +1419,7 @@ def compare_inventories(current, previous):
 
 def load_baseline(path):
     location = pathlib.Path(path)
-    if location.stat().st_size > 256 * 1024 * 1024:
-        raise ValueError("baseline exceeds 256 MiB")
-    with location.open("r", encoding="utf-8") as stream:
-        value = json.load(stream)
+    value = json.loads(bounded_read(location, 256 * 1024 * 1024))
     if not isinstance(value, dict) or not isinstance(value.get("certificates"), list):
         raise ValueError("baseline must be a JSON report containing certificates")
     for item in value["certificates"]:
@@ -1556,21 +1479,22 @@ def verify_inventory(report, args):
     bundle = pathlib.Path(args.verify_with)
     if not bundle.is_file():
         raise ValueError("--verify-with requires an existing CA bundle file")
-    if bundle.stat().st_size > args.max_bytes:
-        raise ValueError("verification CA bundle exceeds --max-bytes")
+    reference = bounded_read(bundle, args.max_bytes)
     for record in unique_certificates(report):
         item = {"sha256": record["sha256"], "subject": record.get("subject"),
                 "source": record["path"]}
         try:
-            pem = extract_pem_by_digest(record["path"], record["sha256"], args.max_bytes)
+            pem = args._pem_cache.get(record["sha256"])
             if pem is None:
                 item["status"] = "unavailable"
                 item["detail"] = "Certificate bytes could not be recovered"
             else:
-                with tempfile.NamedTemporaryFile(suffix=".pem") as stream:
+                with tempfile.NamedTemporaryFile(suffix=".pem") as stream, tempfile.NamedTemporaryFile(suffix=".pem") as ca:
+                    ca.write(reference)
+                    ca.flush()
                     stream.write(pem)
                     stream.flush()
-                    command = run_command(["openssl", "verify", "-CAfile", str(bundle),
+                    command = run_command(["openssl", "verify", "-no-CApath", "-no-CAstore", "-CAfile", ca.name,
                                            stream.name], timeout=args.verify_timeout)
                 item["status"] = "verified" if command.get("exit_code") == 0 else "failed"
                 item["detail"] = (command.get("stdout") or command.get("stderr") or
@@ -1601,6 +1525,13 @@ def filter_report(report, args):
     return records
 
 
+def platform_info():
+    try:
+        return dict(line.split('=', 1) for line in pathlib.Path('/etc/os-release').read_text().splitlines() if '=' in line)
+    except OSError:
+        return {}
+
+
 def enrich_report(report, args):
     now = dt.datetime.now(UTC)
     unique = inventory_map(report)
@@ -1619,6 +1550,8 @@ def enrich_report(report, args):
                 crypto += 1
     for record in report["certificates"]:
         record["audit_findings"] = classify_certificate(record, args, now)
+    report["version"] = "2.0.0"
+    report["platform"] = {"distribution": platform_info(), "openssl": ssl.OPENSSL_VERSION}
     report["audit"] = {
         "evaluated_unique": len(unique), "critical_count": critical,
         "crypto_count": crypto, "severity_counts": dict(severity_counts),
@@ -1747,7 +1680,7 @@ def build_issuer_graph(report):
             "sha256": record.get("sha256"),
             "subject": subject,
             "issuer": issuer,
-            "self_issued": subject == issuer,
+            "self_issued": bool(subject and subject == issuer),
             "issuer_name_candidates": [item.get("sha256") for item in candidates],
             "candidate_count": len(candidates),
             "issued_name_matches": len(by_issuer.get(subject, [])),
@@ -1781,27 +1714,8 @@ def certificate_expiration_calendar(report):
 
 
 def inspect_bundle_integrity(report):
-    sources = []
-    for file_record in report["files"]:
-        path = pathlib.Path(file_record["path"])
-        entry = {"path": str(path), "sha256": None, "bytes": None}
-        try:
-            if path.stat().st_size > 64 * 1024 * 1024:
-                entry["error"] = "file exceeds integrity inspection limit"
-            else:
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    while True:
-                        chunk = stream.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                entry["sha256"] = digest.hexdigest()
-                entry["bytes"] = path.stat().st_size
-        except OSError as error:
-            entry["error"] = str(error)
-        sources.append(entry)
-    return sources
+    return [{"path": item["path"], "sha256": item.get("sha256"),
+             "bytes": item.get("bytes")} for item in report["files"]]
 
 
 def summarize_key_families(report):
@@ -1922,6 +1836,12 @@ def enhanced_main(argv=None):
             args.recursive,
             args.max_files,
         )
+        protected = {path.resolve() for path in paths}
+        if args.verify_with:
+            protected.add(pathlib.Path(args.verify_with).resolve())
+        for destination in (args.output, args.write_baseline):
+            if destination and pathlib.Path(destination).resolve() in protected:
+                raise ValueError("output overlaps certificate input")
         records, files, scan_errors = scan(paths, args)
         report = build_report(
             records,
@@ -1930,6 +1850,8 @@ def enhanced_main(argv=None):
             args,
         )
         enrich_report(report, args)
+        if args.write_baseline and report.get("selection"):
+            raise ValueError("cannot write a filtered baseline")
         export_enhanced(report, args)
         if args.write_baseline:
             write_atomic(args.write_baseline, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
